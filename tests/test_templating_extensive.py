@@ -696,6 +696,32 @@ class TestSetTemplateToMetaFilePaths(unittest.TestCase):
                                      template_params={'pTitle': 'Attachment PDF'})
             assert_valid_pdf(self, doc.to_pdf(engine='typst', verb=0))
 
+    def test_direct_template_id_pdf_build_uses_assets(self):
+        # the direct flow (template given as a template id, not via metadata)
+        # must load the template directory's asset files ("assets/" and
+        # "<id>.assets/") just like the set_template_to_meta flow; the image
+        # reference must live OUTSIDE the body markers so it survives rendering
+        src = ('// pydocmaker:parameters:begin \n\n'
+               '// pydocmaker:param:pTitle\n'
+               '#let pTitle = ""\n\n'
+               '// pydocmaker:parameters:end \n\n'
+               '#image("logo.png", width: 2cm)\n'
+               '// pydocmaker:body:begin\n'
+               'placeholder\n'
+               '// pydocmaker:body:end\n')
+        with tempfile.TemporaryDirectory() as td:
+            make_template_dir(td, source=src)
+            os.makedirs(Path(td, 'assets'))
+            Path(td, 'assets', 'logo.png').write_bytes(PNG_1PX)
+            try:
+                self.assertTrue(pyd.register_new_template_dir(td))
+                doc = pyd.Doc().add_text('Body')
+                assert_valid_pdf(self, doc.to_pdf(engine='typst', template='tmpl.typ',
+                                                  template_params={'pTitle': 'Direct Id PDF'},
+                                                  verb=0))
+            finally:
+                pyd.templating.remove_from_template_dir(td)
+
 
 if __name__ == '__main__':
     unittest.main()

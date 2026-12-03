@@ -49,6 +49,7 @@ __all__ = ['DocTemplate', 'BlockDocTemplate', 'TemplateDirSource', 'handle_templ
            'get_template_params', 'resolve_template_id', 'determine_engine_from_template',
            'register_raw_template_file', 'find_template_file_references',
            'load_param_file_values', 'template_file_tformat', 'resolve_template_argument',
+           'config_default_template_set', 'config_default_template_get', 'get_default_template_id',
            'parse', 'scaffold', 'update_params', 'render', 'detect',
            'map_legacy_params', 'LEGACY_PARAM_MAP']
     
@@ -163,16 +164,39 @@ def handle_template(template, default_template, tformat=None, template_engine='a
         # candidates first) so the direct and the metadata template flows
         # always end up on the same template file
         template_obj = None
+        resolved_id = None
         tdir = TemplateDirSource(tformat=tformat)
         for cand in _candidate_template_ids(template, tformat):
-            template_obj = tdir.get(cand, None)
-            if template_obj is not None:
+            try:
+                resolved_id = tdir.resolve_template_id(cand)
                 break
-        if template_obj is None:
-            template_obj = tdir.get(template, None)
+            except KeyError:
+                pass
+        if resolved_id is None:
+            try:
+                resolved_id = tdir.resolve_template_id(template)
+            except KeyError:
+                pass
+        if resolved_id is not None:
+            template_obj = tdir.get(resolved_id, None)
+            if template_obj is None:
+                resolved_id = None
         if template_obj is None:
             template_obj = Template(template)
             template_str = str(template)
+        else:
+            # load the template's assets (the global "assets/" folder and the
+            # template specific "<id>.assets/" folder of the registered template
+            # directories) exactly like DocTemplate.from_tid does for the
+            # metadata flow, so template ids given directly (e.g.
+            # doc.to_pdf(..., template="default")) find their asset files too
+            try:
+                template_attachments = tdir.get_attachments([resolved_id])
+                attachments.update(template_attachments.get('', {}))
+                attachments.update(template_attachments.get(resolved_id, {}))
+            except Exception as err:
+                util.log.warning(f'failed to load the attachments of template '
+                                 f'{resolved_id!r}: {err}')
 
     else:
         raise KeyError(f'Unknown template type! {type(template)=}')
@@ -376,6 +400,110 @@ def resolve_template_id(template_id, template_dir=None, tformat=None, on_error='
             raise err
         else:
             return on_error
+
+
+# --------------------------------------------------------------------------- #
+# default template config (used by the convert backends when no template is
+# given; see get_default_template_id)
+# --------------------------------------------------------------------------- #
+
+_default_template = None  # None | str | dict
+
+_DEFAULT_TEMPLATE_FORMATS = ('html', 'typ', 'tex')
+_DEFAULT_TEMPLATE_ALIASES = {'typst': 'typ', 'latex': 'tex'}
+
+def config_default_template_set(value=None):
+    """Set the default template used when no template is given.
+
+    Args:
+        value (None | str | dict): None resets the config so the backends use
+            their built-in default template again; a str is a template id
+            (e.g. 'base' or 'report') resolved per requested format; a dict
+            maps formats to template ids, e.g.
+            ``{'html': 'base.html', 'typ': 'report.typ', 'tex': 'report.tex'}``
+            (alias keys 'typst' and 'latex' are accepted).
+
+    Raises:
+        ValueError: for an empty string or a dict key that is not a known
+            template format.
+        TypeError: for values that are neither None, str nor dict, or for
+            dict values that are not strings.
+
+    Existence is NOT validated here (template dirs can be registered later);
+    resolution + fallback happens per convert call via get_default_template_id().
+    """
+    global _default_template
+    if value is None:
+        _default_template = None
+    elif isinstance(value, str):
+        value = value.strip()
+        if not value:
+            raise ValueError("default template must be a non-empty template id, a {'html': ..., 'typ': ..., 'tex': ...} dict or None")
+        _default_template = value
+    elif isinstance(value, dict):
+        normalized = {}
+        for key, val in value.items():
+            if not isinstance(key, str):
+                raise TypeError(f'default template format keys must be strings, got {key!r}')
+            fmt = key.strip().lower()
+            fmt = _DEFAULT_TEMPLATE_ALIASES.get(fmt, fmt)
+            if fmt not in _DEFAULT_TEMPLATE_FORMATS:
+                raise ValueError(f"invalid default template format key {key!r}; must be one of {', '.join(_DEFAULT_TEMPLATE_FORMATS)}")
+            if not isinstance(val, str):
+                raise TypeError(f'default template for format {fmt!r} must be a non-empty template id string, got {val!r}')
+            val = val.strip()
+            if not val:
+                raise ValueError(f'default template for format {fmt!r} must be a non-empty template id')
+            normalized[fmt] = val
+        _default_template = normalized
+    else:
+        raise TypeError(f'default template must be None, a template id string or a dict of format -> template ids, got {type(value).__name__}')
+    return _default_template
+
+def config_default_template_get():
+    """Return the configured default template (None, str or dict)."""
+    return _default_template
+
+def get_default_template_id(tformat=None):
+    """Resolve the configured default template id for a format (or None).
+
+    Mirrors handle_template's candidate resolution so the returned id renders
+    through the exact same path. None/str/dict handling:
+    - raw is None -> None
+    - dict -> candidate = raw.get(normalized tformat); str -> candidate = raw
+    - verify with _candidate_template_ids(candidate, tformat) and
+      resolve_template_id(cand, tformat=tformat, on_error=None); on success
+      return the raw candidate (e.g. 'base'), on failure log a warning
+      ('configured default template ... was not found; using the built-in
+      default template instead') and return None.
+    - tformat None + dict value -> None (ambiguous)
+    """
+    raw = _default_template
+    if raw is None:
+        return None
+
+    norm = _normalize_tformat_arg(tformat)
+
+    if isinstance(raw, dict):
+        if norm is None:
+            return None
+        candidate = raw.get(norm)
+        if not candidate:
+            return None
+    else:
+        candidate = raw
+
+    try:
+        for cand in _candidate_template_ids(candidate, norm):
+            if resolve_template_id(cand, tformat=norm, on_error=None):
+                return candidate
+        if resolve_template_id(candidate, tformat=norm, on_error=None):
+            return candidate
+    except Exception:
+        pass
+
+    util.log.warning(f'configured default template {candidate!r} was not found; using the built-in default template instead')
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -1323,7 +1451,10 @@ class TemplateDirSource():
             folderpath = os.path.join(template_dir, folder) 
             if os.path.exists(folderpath) and os.path.isdir(folderpath):
                 for file in os.listdir(folderpath):
-                    with open(os.path.join(folderpath, file), 'rb') as f:
+                    filepath = os.path.join(folderpath, file)
+                    if not os.path.isfile(filepath):
+                        continue  # skip sub directories
+                    with open(filepath, 'rb') as f:
                         dc[file] = f.read()
             return dc
         

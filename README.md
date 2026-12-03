@@ -167,24 +167,6 @@ Supported save/load formats for `Doc.save`/`Doc.load`:
 **Note**: Saving and Loading is fundamentally different from exporting a report (e.G. to_html), since save/load allows round trip loading and saving, while exporting makes nice documents to view in other other software and not load again.  
 
 
-### Configuring Options:
-
-All configurable options for this package are in `pydocmaker.options`. They are always callable 
-functions with "*_get", "*_set", "*_scan" etc. 
-
-```python
-
-import pydocmaker as pyd
-
-pyd.options.pandoc_allowed_set(False)
-print(pyd.options.pandoc_allowed_get())
-
-pyd.options.pdf_engine_set('typst') # default
-print(pyd.options.pdf_engine_get())
-
-```
-
-
 ### Command Line Interface (CLI)
 
 `pydocmaker` also ships with a command-line interface that covers the most common workflows
@@ -254,6 +236,38 @@ pydocmaker build README.md -t report.tex -a ./assets -a logo.png
 ```
 
 For the full CLI reference see the documentation: [CLI Reference](https://pydocmaker.readthedocs.io/en/latest/cli_reference.html).
+
+
+### Configuring Options:
+
+All configurable options for this package are in `pydocmaker.options`. They are always callable 
+functions with "*_get", "*_set", "*_scan" etc. 
+
+```python
+
+import pydocmaker as pyd
+
+pyd.options.pandoc_allowed_set(False)
+print(pyd.options.pandoc_allowed_get())
+
+pyd.options.pdf_engine_set('typst') # default
+print(pyd.options.pdf_engine_get())
+
+# select the default template used by the tex/html/typst backends when no
+# template is given (None -> the backend built-in default template)
+pyd.options.default_template_set('report')
+pyd.options.default_template_set({'html': 'base', 'typ': 'report.typ', 'tex': 'report.tex'})
+pyd.options.default_template_set(None) # reset
+
+# automatically add missing latex packages to the preamble (default True)
+pyd.options.latex_add_missing_packages_set(True)
+print(pyd.options.latex_add_missing_packages_get())
+
+```
+
+**Default template** — `pyd.options.default_template_set(...)` accepts a template id (`'base'`, `'report'`), a dict mapping formats to template ids (`{'html': ..., 'typ': ..., 'tex': ...}`) or `None` to reset. When unset or not resolvable, the backends keep using their built-in default template. The precedence is unchanged: an explicit `template` argument always wins over the document metadata template, which wins over this config.
+
+**LaTeX missing packages** — when exporting to LaTeX with a custom template that does not load all the packages the generated body needs (e.g. `listings`, `xltabular`, `graphicx`, `xcolor`), pydocmaker logs a warning and (unless disabled via `pyd.options.latex_add_missing_packages_set(False)`) inserts the missing `\usepackage` lines into the preamble automatically. This works for classic Jinja2 templates as well as for block templates.
 
 
 ### Block Templates (comment-delimited, standalone-compilable)

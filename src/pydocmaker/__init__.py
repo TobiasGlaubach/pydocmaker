@@ -1,4 +1,4 @@
-__version__ = '2.8.1'
+__version__ = '2.8.2'
 
 
 from pydocmaker.core import Doc, construct, constr, buildingblocks, print_to_pdf, make_pdf_from_tex, show_pdf, is_notebook, load_file_b64
@@ -10,7 +10,7 @@ from pydocmaker import templating
 from pydocmaker.util import upload_report_to_redmine, bcolors, txtcolor, colors_dc, _raise_missing, log, remove_undefined
 
 from pydocmaker.backend.ex_docx import DocxFile, DocxFileW32, can_use_libreoffice, can_use_w32_word
-from pydocmaker.backend.ex_tex import can_run_pandoc
+from pydocmaker.backend.ex_tex import can_run_pandoc, config_latex_add_missing_packages_get, config_latex_add_missing_packages_set
 
 from pydocmaker.backend.pandoc_api import pandoc_convert_file, pandoc_set_allowed, pandoc_convert
 from pydocmaker.backend.pandoc_api import config_pandoc_allowed_set, config_pandoc_allowed_get
@@ -20,7 +20,8 @@ from pydocmaker.backend.pandoc_api import config_pandoc_allowed_set, config_pand
 from pydocmaker.templating import (DocTemplate, TemplateDirSource, register_new_template_dir, 
                                    get_registered_template_dirs, get_available_template_ids, 
                                    test_template_exists, remove_from_template_dir, 
-                                   get_template_params, resolve_template_id)
+                                   get_template_params, resolve_template_id, 
+                                   config_default_template_get, config_default_template_set)
 
 from pydocmaker import blocktmpl
 from pydocmaker.blocktmpl import (BlockDocTemplate as BlockTemplate,
@@ -107,6 +108,10 @@ class options:
     pandoc_allowed_set = config_pandoc_allowed_set
     pandoc_allowed_get = config_pandoc_allowed_get
     typst_installed = test_typst_installed
+    latex_add_missing_packages_get = config_latex_add_missing_packages_get
+    latex_add_missing_packages_set = config_latex_add_missing_packages_set
+    default_template_get = config_default_template_get
+    default_template_set = config_default_template_set
 
     get_info_on_optional_components = info_optionals
 

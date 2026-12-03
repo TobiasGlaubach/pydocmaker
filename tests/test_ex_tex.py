@@ -257,5 +257,227 @@ class TestPandocBatching(unittest.TestCase):
         self.assertEqual(calls, ['batch'])
 
 
+MINIMAL_TMPL = (
+    "\\documentclass[a4paper]{article}\n"
+    "\\usepackage{geometry}\n"
+    "\\begin{document}\n"
+    "{{ body }}\n"
+    "\\end{document}\n"
+)
+
+NO_USEPACKAGE_TMPL = (
+    "\\documentclass[a4paper]{article}\n"
+    "\\begin{document}\n"
+    "{{ body }}\n"
+    "\\end{document}\n"
+)
+
+COMMENTED_USEPACKAGE_TMPL = (
+    "\\documentclass{article}\n"
+    "% \\usepackage{listings}\n"
+    "\\begin{document}\n"
+    "{{ body }}\n"
+    "\\end{document}\n"
+)
+
+# new style comment-delimited block template (pydocmaker: markers)
+BLOCK_TMPL = (
+    "\\documentclass[a4paper]{article}\n"
+    "\\usepackage{geometry}\n"
+    "% my custom block template\n"
+    "% pydocmaker:parameters:begin\n"
+    "% pydocmaker:param:pTitle\n"
+    "\\providecommand{\\pTitle}{My Title}\n"
+    "% pydocmaker:parameters:end\n"
+    "\\begin{document}\n"
+    "% pydocmaker:body:begin\n"
+    "Document body placeholder\n"
+    "% pydocmaker:body:end\n"
+    "\\end{document}\n"
+)
+
+BLOCK_TMPL_NO_USEPACKAGE = (
+    "\\documentclass[a4paper]{article}\n"
+    "% my custom block template\n"
+    "% pydocmaker:parameters:begin\n"
+    "% pydocmaker:param:pTitle\n"
+    "\\providecommand{\\pTitle}{My Title}\n"
+    "% pydocmaker:parameters:end\n"
+    "\\begin{document}\n"
+    "% pydocmaker:body:begin\n"
+    "Document body placeholder\n"
+    "% pydocmaker:body:end\n"
+    "\\end{document}\n"
+)
+
+
+class TestLatexPackageCheck(unittest.TestCase):
+    """Tests for the missing latex package detection and auto-add."""
+
+    def setUp(self) -> None:
+        self.addCleanup(ex_tex.config_latex_add_missing_packages_set, True)
+        ex_tex.config_latex_add_missing_packages_set(True)
+
+    @staticmethod
+    def _package_doc():
+        # needs listings (verbatim), xltabular (table with header),
+        # xcolor (colored text) and hyperref (\href)
+        return [
+            {'typ': 'verbatim', 'children': 'print("hi")'},
+            {'typ': 'table', 'children': [['a', 'b']], 'header': ['h1', 'h2']},
+            {'typ': 'latex', 'children': r'\href{http://example.com}{link}'},
+            {'typ': 'text', 'children': 'colored text', 'color': 'red'},
+        ]
+
+    def test_find_used_packages(self):
+        doc = (
+            "\\documentclass{article}\n"
+            "\\usepackage[dvipsnames]{xcolor}\n"
+            "\\usepackage{amsmath,amssymb}\n"
+            "\\RequirePackage{graphicx}\n"
+            "% \\usepackage{listings}\n"
+            "\\begin{document}\n"
+            "\\usepackage{float}\n"
+            "\\end{document}\n"
+        )
+        used = ex_tex._find_used_packages(doc)
+        self.assertIn('xcolor', used)
+        self.assertIn('amsmath', used)
+        self.assertIn('amssymb', used)
+        self.assertIn('graphicx', used)
+        self.assertNotIn('listings', used)  # commented out
+        self.assertNotIn('float', used)  # after \begin{document}
+        # transitive provisions
+        self.assertIn('color', used)
+        self.assertIn('graphics', used)
+
+    def test_find_used_packages_transitive_provision(self):
+        doc = "\\documentclass{article}\n\\usepackage{xltabular}\n\\begin{document}\n\\end{document}\n"
+        used = ex_tex._find_used_packages(doc)
+        self.assertIn('xltabular', used)
+        self.assertIn('longtable', used)
+        self.assertIn('tabularx', used)
+        self.assertIn('array', used)
+
+    def test_find_needed_packages(self):
+        self.assertEqual(ex_tex._find_needed_packages(r'\begin{lstlisting}x\end{lstlisting}'), ['listings'])
+        self.assertEqual(ex_tex._find_needed_packages(r'\begin{xltabular}{\textwidth}{X}'), ['xltabular'])
+        self.assertEqual(ex_tex._find_needed_packages(r'\includegraphics[width=0.8\textwidth]{x.png}'), ['graphicx'])
+        self.assertIn('xcolor', ex_tex._find_needed_packages(r'\textcolor{red}{x}'))
+        self.assertIn('xcolor', ex_tex._find_needed_packages(r'\color{red}'))
+        self.assertIn('float', ex_tex._find_needed_packages(r'\begin{figure}[H]'))
+        self.assertIn('hyperref', ex_tex._find_needed_packages(r'\url{http://example.com}'))
+
+    def test_find_needed_packages_ignores_verbatim_content(self):
+        self.assertEqual(ex_tex._find_needed_packages(
+            r'\begin{verbatim}\includegraphics{x.png}\end{verbatim}'), [])
+        self.assertEqual(ex_tex._find_needed_packages(
+            r'\begin{lstlisting}\includegraphics{x.png}\end{lstlisting}'), ['listings'])
+
+    def test_convert_inserts_missing_packages(self):
+        with self.assertLogs('pydocmaker', level='WARNING') as cm:
+            out = ex_tex.convert(self._package_doc(), template=MINIMAL_TMPL, with_attachments=False)
+        self.assertTrue(any('does not load the package' in m for m in cm.output))
+
+        lines = out.split('\n')
+        i_geo = next(i for i, l in enumerate(lines) if r'\usepackage{geometry}' in l)
+        self.assertEqual(lines[i_geo + 1], r'\usepackage{listings}')
+        self.assertEqual(lines[i_geo + 2], r'\usepackage{xltabular}')
+        self.assertEqual(lines[i_geo + 3], r'\usepackage[dvipsnames]{xcolor}')
+        # hyperref conventionally loads last
+        self.assertEqual(lines[i_geo + 4], r'\usepackage{hyperref}')
+        self.assertEqual(lines[i_geo + 5], r'\begin{document}')
+        # the body is still rendered
+        self.assertIn(r'\begin{lstlisting}', out)
+        self.assertIn(r'\href{http://example.com}{link}', out)
+
+    def test_convert_inserts_after_documentclass_without_usepackage(self):
+        doc = [{'typ': 'verbatim', 'children': 'x = 1'}]
+        with self.assertLogs('pydocmaker', level='WARNING'):
+            out = ex_tex.convert(doc, template=NO_USEPACKAGE_TMPL, with_attachments=False)
+        lines = out.split('\n')
+        self.assertEqual(lines[0], r'\documentclass[a4paper]{article}')
+        self.assertEqual(lines[1], r'\usepackage{listings}')
+        self.assertEqual(lines[2], r'\begin{document}')
+
+    def test_convert_config_disabled_leaves_document_unchanged(self):
+        ex_tex.config_latex_add_missing_packages_set(False)
+        with self.assertLogs('pydocmaker', level='WARNING') as cm:
+            out = ex_tex.convert(self._package_doc(), template=MINIMAL_TMPL, with_attachments=False)
+        # warning still logged, but nothing inserted
+        self.assertTrue(any('does not load the package' in m for m in cm.output))
+        self.assertIn(r'\usepackage{geometry}' + '\n' + r'\begin{document}', out)
+        self.assertNotIn(r'\usepackage{listings}', out)
+        self.assertIn(r'\begin{lstlisting}', out)
+
+    def test_convert_default_template_example_doc_no_warning(self):
+        from src.pydocmaker import get_example
+        doc = get_example().dump()
+        with self.assertNoLogs('pydocmaker', level='WARNING'):
+            out = ex_tex.convert(doc, with_attachments=False)
+        # the default template provides all needed packages -> no insertion
+        self.assertEqual(out.count(r'\usepackage{hyperref}'), 1)
+        self.assertIn(r'\begin{lstlisting}', out)
+
+    def test_convert_body_only_template_not_checked(self):
+        with self.assertLogs('pydocmaker', level='WARNING') as cm:
+            out = ex_tex.convert(self._package_doc(), template='', with_attachments=False)
+        # the empty-template warning fires, but no package warning/insertion
+        self.assertFalse(any('does not load the package' in m for m in cm.output))
+        self.assertNotIn(r'\documentclass', out)
+        self.assertNotIn(r'\usepackage', out)
+        self.assertIn(r'\begin{lstlisting}', out)
+
+    def test_convert_commented_usepackage_not_anchor_or_present(self):
+        doc = [{'typ': 'verbatim', 'children': 'x = 1'}]
+        with self.assertLogs('pydocmaker', level='WARNING') as cm:
+            out = ex_tex.convert(doc, template=COMMENTED_USEPACKAGE_TMPL, with_attachments=False)
+        # the commented usepackage does not count as present -> listings missing
+        self.assertTrue(any('listings' in m for m in cm.output))
+        lines = out.split('\n')
+        # ... and it is not used as the insertion anchor either
+        self.assertEqual(lines[0], r'\documentclass{article}')
+        self.assertEqual(lines[1], r'\usepackage{listings}')
+        self.assertEqual(lines[2], '% ' + r'\usepackage{listings}')
+
+    def test_convert_block_template_inserts_missing_packages(self):
+        # new style block template: the package check runs on the rendered
+        # block-template output and inserts behind the last usepackage line
+        with self.assertLogs('pydocmaker', level='WARNING') as cm:
+            out = ex_tex.convert(self._package_doc(), template=BLOCK_TMPL, with_attachments=False)
+        self.assertTrue(any('does not load the package' in m for m in cm.output))
+
+        # the template was rendered through the block engine
+        self.assertIn('% my custom block template', out)
+        self.assertIn('% pydocmaker:body:begin', out)
+        self.assertIn('% pydocmaker:body:end', out)
+        self.assertIn(r'\providecommand{\pTitle}{My Title}', out)
+        self.assertIn('print("hi")', out)
+
+        # the missing packages were inserted after the last usepackage line,
+        # before the parameters section of the block template
+        lines = out.split('\n')
+        i_geo = next(i for i, l in enumerate(lines) if r'\usepackage{geometry}' in l)
+        self.assertEqual(lines[i_geo + 1], r'\usepackage{listings}')
+        self.assertEqual(lines[i_geo + 2], r'\usepackage{xltabular}')
+        self.assertEqual(lines[i_geo + 3], r'\usepackage[dvipsnames]{xcolor}')
+        self.assertEqual(lines[i_geo + 4], r'\usepackage{hyperref}')
+        self.assertEqual(lines[i_geo + 5], '% my custom block template')
+        self.assertEqual(lines[i_geo + 6], '% pydocmaker:parameters:begin')
+
+    def test_convert_block_template_inserts_after_documentclass(self):
+        # block template without any usepackage -> insertion right after
+        # the documentclass line, before the parameters section
+        doc = [{'typ': 'verbatim', 'children': 'x = 1'}]
+        with self.assertLogs('pydocmaker', level='WARNING'):
+            out = ex_tex.convert(doc, template=BLOCK_TMPL_NO_USEPACKAGE, with_attachments=False)
+        lines = out.split('\n')
+        self.assertEqual(lines[0], r'\documentclass[a4paper]{article}')
+        self.assertEqual(lines[1], r'\usepackage{listings}')
+        self.assertEqual(lines[2], '% my custom block template')
+        self.assertIn('% pydocmaker:body:begin', out)
+        self.assertIn('x = 1', out)
+
+
 if __name__ == '__main__':
     unittest.main()

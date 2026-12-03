@@ -183,5 +183,5 @@ prompts.md
 profile*.svg
 .gitignore
 pdf
-release-notes-*
+# release-notes-*
 *.kilo/plans*

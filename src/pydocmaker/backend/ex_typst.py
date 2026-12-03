@@ -13,9 +13,9 @@ except Exception as err:
     from .baseformatter import BaseFormatter
 
 try:
-    from pydocmaker.templating import handle_template
+    from pydocmaker.templating import handle_template, get_default_template_id
 except Exception as err:
-    from ..templating import handle_template
+    from ..templating import handle_template, get_default_template_id
 
 try:
     from pydocmaker import util
@@ -503,6 +503,8 @@ def convert(doc:List[dict], template = None, template_params=None, ret_attachmen
     tmp = list(doc.values()) if isinstance(doc, dict) else doc
     body = formatter.digest(tmp)
 
+    if template is None:
+        template = get_default_template_id('typ')
     template_obj, attachments, template_str = handle_template(template, __default_template, tformat='typ', template_engine=template_engine)
     
 
