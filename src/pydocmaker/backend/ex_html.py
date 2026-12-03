@@ -9,9 +9,9 @@ except Exception as err:
     from .baseformatter import BaseFormatter
 
 try:
-    from pydocmaker.templating import handle_template
+    from pydocmaker.templating import handle_template, get_default_template_id
 except Exception as err:
-    from ..templating import handle_template
+    from ..templating import handle_template, get_default_template_id
 
 try:
     from pydocmaker.templating import BlockDocTemplate
@@ -137,6 +137,8 @@ def convert(doc:List[dict], template = None, template_params=None, template_engi
     tmp = list(doc.values()) if isinstance(doc, dict) else doc
     body = html_renderer().format(tmp)
 
+    if template is None:
+        template = get_default_template_id('html')
     template_obj, attachments, template_str = handle_template(template, __default_template, tformat='html', template_engine=template_engine)
     
     kw = copy.deepcopy(template_params)
