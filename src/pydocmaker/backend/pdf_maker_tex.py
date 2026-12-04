@@ -15,7 +15,7 @@ import shutil
 import warnings
 import zipfile
 
-from pydocmaker.util import log
+from pydocmaker.util import log, sanitize_attachment_name
 
 
 # Define a function to test if pdflatex, lualatex, or xelatex is installed
@@ -263,6 +263,9 @@ def make_pdf_from_tex(input_latex_text, attachments_dc=None, docname='', out_for
             # write all attachments to the folder
             for filename, file_content_bytes in attachments_dc.items():
                 assert isinstance(filename, str) and isinstance(file_content_bytes, (bytes, str)), f'attachments_dc must only contain path:bytes pairs but given was {filename=} with content type {type(file_content_bytes)}'
+                # guard against path traversal: attachment names must stay
+                # relative paths inside the compile folder
+                filename = sanitize_attachment_name(filename)
                 if verb: log.info(f'Writing file: {filename}')
                 out_path = os.path.join(output_dir, filename)
                 # attachment keys may contain subpaths (e.g. "images/logo.png")
@@ -315,7 +318,7 @@ def make_pdf_from_tex(input_latex_text, attachments_dc=None, docname='', out_for
                     if os.path.exists(output_dir):
                         files_in_dir = os.listdir(output_dir)
                         sep = '\n-'
-                        info_string += f"\The directory '{output_dir}' exists and contains the following files:\n{sep.join(files_in_dir)}"
+                        info_string += f"\nThe directory '{output_dir}' exists and contains the following files:\n{sep.join(files_in_dir)}"
                     else:
                         info_string += f"\nThe directory {output_dir} does not exist either."
                     if os.path.exists(logfile):

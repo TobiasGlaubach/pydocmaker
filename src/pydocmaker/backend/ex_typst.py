@@ -444,6 +444,10 @@ def compile_with_typst(typst_code: Union[str, List[dict]], output: str = None, v
     if files_to_upload:
         attachments.update(files_to_upload)
 
+    # guard against path traversal: attachment names must stay relative
+    # paths inside the compile folder
+    attachments = {util.sanitize_attachment_name(k): v for k, v in attachments.items()}
+
     for k in attachments:
         if isinstance(attachments[k], str) and os.path.exists(attachments[k]):
             attachments[k] = Path(attachments[k])
@@ -505,7 +509,7 @@ def convert(doc:List[dict], template = None, template_params=None, ret_attachmen
 
     if template is None:
         template = get_default_template_id('typ')
-    template_obj, attachments, template_str = handle_template(template, __default_template, tformat='typ', template_engine=template_engine)
+    template_obj, attachments, template_str = handle_template(template, __default_template, tformat='typ', template_engine=template_engine, verb=verb)
     
 
     try:

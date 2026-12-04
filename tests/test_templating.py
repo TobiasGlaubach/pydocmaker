@@ -135,8 +135,30 @@ class TestFromTidEquivalence(unittest.TestCase):
         else:
             raise err
         templates, params, attachments_all = t.get_all()
-        attch = {**attachments_all[''], **attachments_all[template_id]}
         template, params = templates[template_id], params[template_id]
+        # oracle for the targeted attachment loading: only the directory the
+        # template file lives in contributes -- its global assets/ folder, its
+        # <stem>.assets/ folder and (for the loose reference scan) its own
+        # files; the other registered template directories never contribute
+        own = next((d for d in t.template_dirs
+                    if os.path.isfile(os.path.join(d, template_id))), None)
+        attch = {}
+        if own is not None:
+            stem = template_id.rsplit('.', 1)[0]
+            for folder in ('assets', stem + '.assets'):
+                fpath = os.path.join(own, folder)
+                if os.path.isdir(fpath):
+                    for fn in os.listdir(fpath):
+                        p = os.path.join(fpath, fn)
+                        if os.path.isfile(p):
+                            with open(p, 'rb') as f:
+                                attch[fn] = f.read()
+            scanned = templating._scan_template_source(
+                os.path.join(own, template_id), tformat)
+            for key, value in scanned.items():
+                attch.setdefault(key, value)
+        else:
+            attch = {**attachments_all[''], **attachments_all[template_id]}
         if isinstance(template, templating.BlockDocTemplate):
             return templating.BlockDocTemplate(template.template, params=params,
                                                attachments=attch, tformat=None,
@@ -311,6 +333,441 @@ class TestHandleTemplateIdAssets(unittest.TestCase):
                     tid, None, tformat=tformat)
                 self.assertNotEqual(template_str, tid)  # resolved, not raw
                 self.assertEqual(attachments, {})
+
+
+# templates referencing loose files next to them (no assets/ folders): the
+# reference scan of find_template_file_references must pick these up in the
+# normal template flows, not only via set_template_to_meta / the CLI
+REF_TEX_SOURCE = """\\documentclass{article}
+\\begin{document}
+% pydocmaker:parameters:begin
+% pydocmaker:param:pLogo
+\\providecommand{\\pLogo}{logo.png}
+% pydocmaker:parameters:end
+\\includegraphics{loose.png}
+% pydocmaker:body:begin
+placeholder text
+% pydocmaker:body:end
+\\end{document}
+"""
+
+REF_TYP_SOURCE = """// pydocmaker:parameters:begin
+// pydocmaker:param:pLogo
+#let pLogo = "logo.png"
+// pydocmaker:parameters:end
+#image("loose.png", width: 2cm)
+// pydocmaker:body:begin
+placeholder
+// pydocmaker:body:end
+"""
+
+REF_JINJA_TEX_SOURCE = '\\includegraphics{loose.png}\nJINJA {{ body }}\n'
+
+
+class TestTemplateReferenceScanning(unittest.TestCase):
+    """Loose files referenced by a template source are collected everywhere.
+
+    The reference scan (``find_template_file_references``) used to run only in
+    the CLI ``-t`` and ``set_template_to_meta`` flows; it now covers every
+    template resolution: template ids, template file paths, template
+    directories and template objects (the metadata flow).
+    """
+
+    def _make_dir(self, td):
+        with open(os.path.join(td, 'btpl.tex'), 'w', encoding='utf-8') as f:
+            f.write(REF_TEX_SOURCE)
+        with open(os.path.join(td, 'btyp.typ'), 'w', encoding='utf-8') as f:
+            f.write(REF_TYP_SOURCE)
+        with open(os.path.join(td, 'jtpl.tex.j2'), 'w', encoding='utf-8') as f:
+            f.write(REF_JINJA_TEX_SOURCE)
+        with open(os.path.join(td, 'loose.png'), 'wb') as f:
+            f.write(b'LOOSE-PNG')
+        with open(os.path.join(td, 'logo.png'), 'wb') as f:
+            f.write(b'LOGO-PNG')
+
+    def test_block_template_id_loads_loose_references(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._make_dir(td)
+            try:
+                self.assertTrue(templating.register_new_template_dir(td))
+                for tid in ('btpl', 'btyp'):
+                    with self.subTest(tid=tid):
+                        template_obj, attachments, template_str = templating.handle_template(
+                            tid, None, tformat='tex' if tid == 'btpl' else 'typ')
+                        self.assertEqual(attachments,
+                                         {'loose.png': b'LOOSE-PNG', 'logo.png': b'LOGO-PNG'})
+            finally:
+                templating.remove_from_template_dir(td)
+
+    def test_jinja_template_id_loads_loose_references(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._make_dir(td)
+            try:
+                self.assertTrue(templating.register_new_template_dir(td))
+                template_obj, attachments, template_str = templating.handle_template(
+                    'jtpl', None, tformat='tex')
+                self.assertNotIsInstance(template_obj, templating.BlockDocTemplate)
+                # note: no logo.png -- block parameter defaults only exist in
+                # block templates; the includegraphics reference is found
+                self.assertEqual(attachments, {'loose.png': b'LOOSE-PNG'})
+            finally:
+                templating.remove_from_template_dir(td)
+
+    def test_file_path_templates_load_loose_references(self):
+        # template file paths (block and jinja) collect the loose references
+        # of the file's directory
+        with tempfile.TemporaryDirectory() as td:
+            self._make_dir(td)
+            for fname, tformat, is_block in (('btpl.tex', 'tex', True),
+                                             ('jtpl.tex.j2', 'tex', False)):
+                with self.subTest(fname=fname):
+                    template_obj, attachments, template_str = templating.handle_template(
+                        os.path.join(td, fname), None, tformat=tformat)
+                    if is_block:
+                        self.assertIsInstance(template_obj, templating.BlockDocTemplate)
+                        self.assertEqual(attachments,
+                                         {'loose.png': b'LOOSE-PNG', 'logo.png': b'LOGO-PNG'})
+                    else:
+                        self.assertEqual(attachments, {'loose.png': b'LOOSE-PNG'})
+
+    def test_directory_template_argument_resolves_and_scans(self):
+        # a directory with exactly one template file resolves to that file
+        # and collects its loose references (same behavior as the CLI -t)
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as td2:
+            with open(os.path.join(td2, 'only.tex'), 'w', encoding='utf-8') as f:
+                f.write(REF_TEX_SOURCE)
+            with open(os.path.join(td2, 'loose.png'), 'wb') as f:
+                f.write(b'LOOSE-PNG')
+            with open(os.path.join(td2, 'logo.png'), 'wb') as f:
+                f.write(b'LOGO-PNG')
+            template_obj, attachments, template_str = templating.handle_template(
+                td2, None, tformat='tex')
+            self.assertIsInstance(template_obj, templating.BlockDocTemplate)
+            self.assertEqual(attachments,
+                             {'loose.png': b'LOOSE-PNG', 'logo.png': b'LOGO-PNG'})
+
+    def test_from_tid_block_template_loads_loose_references(self):
+        # the metadata flow: from_tid must attach loose references of block
+        # templates (only the raw source string reaches the convert backends)
+        with tempfile.TemporaryDirectory() as td:
+            self._make_dir(td)
+            got = templating.DocTemplate.from_tid('btpl', tformat='tex', template_dir=td)
+            self.assertIsInstance(got, templating.BlockDocTemplate)
+            self.assertEqual(got.attachments,
+                             {'loose.png': b'LOOSE-PNG', 'logo.png': b'LOGO-PNG'})
+
+    def test_metadata_flow_object_scans_references(self):
+        # the metadata flow for jinja templates: Doc.to_pdf hands the compiled
+        # template object (from from_tid) to handle_template; the object
+        # carries its on-disk filename so the reference scan runs there
+        with tempfile.TemporaryDirectory() as td:
+            self._make_dir(td)
+            try:
+                self.assertTrue(templating.register_new_template_dir(td))
+                got = templating.DocTemplate.from_tid('jtpl', tformat='tex')
+                self.assertNotIsInstance(got, templating.BlockDocTemplate)
+                template_obj, attachments, template_str = templating.handle_template(
+                    got.template, None, tformat='tex')
+                self.assertEqual(attachments, {'loose.png': b'LOOSE-PNG'})
+            finally:
+                templating.remove_from_template_dir(td)
+
+    def test_assets_folder_precedence_over_loose_references(self):
+        # files from the assets folders are the explicit mechanism: they keep
+        # precedence over a scanned reference with the same name
+        with tempfile.TemporaryDirectory() as td:
+            self._make_dir(td)
+            os.makedirs(os.path.join(td, 'btpl.assets'))
+            with open(os.path.join(td, 'btpl.assets', 'loose.png'), 'wb') as f:
+                f.write(b'ASSETS-FOLDER')
+            try:
+                self.assertTrue(templating.register_new_template_dir(td))
+                template_obj, attachments, template_str = templating.handle_template(
+                    'btpl', None, tformat='tex')
+                self.assertEqual(attachments['loose.png'], b'ASSETS-FOLDER')
+                self.assertEqual(attachments['logo.png'], b'LOGO-PNG')
+            finally:
+                templating.remove_from_template_dir(td)
+
+    def _collect_pydocmaker_warnings(self):
+        import logging
+        records = []
+
+        class _Collect(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        handler = _Collect()
+        logger = logging.getLogger('pydocmaker')
+        logger.addHandler(handler)
+        return records, logger, handler
+
+    def test_reference_scan_resolves_assets_folders(self):
+        # references provided by the template's own assets/ and <stem>.assets/
+        # folders must resolve during the scan (they are where the attachments
+        # are loaded from) -- without spurious "no such file" warnings
+        src = MARKED_TEX_SOURCE.replace(
+            'placeholder text',
+            'placeholder text\n\\includegraphics{global.png}\n\\includegraphics{own.png}')
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, 'btpl.tex'), 'w', encoding='utf-8') as f:
+                f.write(src)
+            os.makedirs(os.path.join(td, 'assets'))
+            with open(os.path.join(td, 'assets', 'global.png'), 'wb') as f:
+                f.write(b'ASSETS-GLOBAL')
+            os.makedirs(os.path.join(td, 'btpl.assets'))
+            with open(os.path.join(td, 'btpl.assets', 'own.png'), 'wb') as f:
+                f.write(b'ASSETS-OWN')
+            try:
+                self.assertTrue(templating.register_new_template_dir(td))
+                records, logger, handler = self._collect_pydocmaker_warnings()
+                try:
+                    template_obj, attachments, template_str = templating.handle_template(
+                        'btpl', None, tformat='tex')
+                finally:
+                    logger.removeHandler(handler)
+                self.assertEqual(attachments['global.png'], b'ASSETS-GLOBAL')
+                self.assertEqual(attachments['own.png'], b'ASSETS-OWN')
+                not_found = [r.getMessage() for r in records if 'no such file' in r.getMessage()]
+                self.assertEqual(not_found, [])
+            finally:
+                templating.remove_from_template_dir(td)
+
+    def test_object_flow_loads_assets_folder_references(self):
+        # a jinja template object handed to handle_template (the Doc.to_pdf
+        # pattern for metadata templates) resolves its references against the
+        # template's own assets folders as well
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, 'jtpl.tex.j2'), 'w', encoding='utf-8') as f:
+                f.write('\\includegraphics{global.png}\nJINJA {{ body }}\n')
+            os.makedirs(os.path.join(td, 'assets'))
+            with open(os.path.join(td, 'assets', 'global.png'), 'wb') as f:
+                f.write(b'ASSETS-GLOBAL')
+            try:
+                self.assertTrue(templating.register_new_template_dir(td))
+                got = templating.DocTemplate.from_tid('jtpl', tformat='tex')
+                template_obj, attachments, template_str = templating.handle_template(
+                    got.template, None, tformat='tex')
+                self.assertEqual(attachments, {'global.png': b'ASSETS-GLOBAL'})
+            finally:
+                templating.remove_from_template_dir(td)
+
+    def test_resolve_template_argument_searches_assets_folders(self):
+        # raw template file flow (set_template_to_meta / CLI -t): references
+        # provided by the assets folders next to the file are attached
+        src = MARKED_TEX_SOURCE.replace(
+            'placeholder text', 'placeholder text\n\\includegraphics{global.png}')
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, 'btpl.tex'), 'w', encoding='utf-8') as f:
+                f.write(src)
+            os.makedirs(os.path.join(td, 'assets'))
+            with open(os.path.join(td, 'assets', 'global.png'), 'wb') as f:
+                f.write(b'ASSETS-GLOBAL')
+            tid, tformat, attachments, params = templating.resolve_template_argument(
+                os.path.join(td, 'btpl.tex'))
+            try:
+                self.assertIn('global.png', attachments)
+                self.assertEqual(attachments['global.png'], b'ASSETS-GLOBAL')
+            finally:
+                # unregister the ad-hoc raw template so it does not leak into
+                # other tests scanning the registered template dirs
+                tpath = templating._find_template_file_in_dirs(tid)
+                if tpath:
+                    templating.remove_from_template_dir(os.path.dirname(tpath))
+
+    def test_get_template_source_robustness(self):
+        # loader-less templates and DocTemplate wrappers used to crash with
+        # an AttributeError inside get_template_source
+        from jinja2 import Template
+        self.assertEqual(templating.get_template_source(Template('{{ body }}')), '')
+        self.assertEqual(templating.get_template_source(
+            templating.DocTemplate('RAW {{ body }}')), 'RAW {{ body }}')
+        tds = templating.TemplateDirSource(_DEFAULT_TEMPLATE_DIR)
+        loader_tpl = tds.get_templates()['base.tex.j2']
+        self.assertIn('{{', templating.get_template_source(loader_tpl))
+
+
+class TestOwnDirAttachments(unittest.TestCase):
+    """Template attachments load from the template's own directory first.
+
+    Once a template is resolved, its attachments come from the directory the
+    template file lives in (loose files, ``assets/`` and
+    ``<stem>.assets/``) with precedence. The ``assets/`` and
+    ``<stem>.assets/`` folders of the other registered template directories
+    and the working directory only fill in *missing* keys (the classic
+    all-directories merge as a non-shadowing fallback), so same-named files
+    can never shadow the template's own assets while shared-asset setups
+    keep working.
+    """
+
+    def _make_own_dir(self, td):
+        with open(os.path.join(td, 'btpl.tex'), 'w', encoding='utf-8') as f:
+            f.write(REF_TEX_SOURCE)
+        with open(os.path.join(td, 'loose.png'), 'wb') as f:
+            f.write(b'OWN-LOOSE')
+        with open(os.path.join(td, 'logo.png'), 'wb') as f:
+            f.write(b'OWN-LOGO')
+        os.makedirs(os.path.join(td, 'assets'))
+        with open(os.path.join(td, 'assets', 'global.bin'), 'wb') as f:
+            f.write(b'OWN-GLOBAL')
+
+    def _make_other_dir(self, td):
+        # another registered template directory: same-named asset files must
+        # NOT shadow the own dir's assets (global assets, the foreign
+        # <stem>.assets folder of a template it does not contain, and a
+        # global asset shadowing a loose reference of the template), while
+        # non-conflicting files fill in as a fallback
+        with open(os.path.join(td, 'other.tex'), 'w', encoding='utf-8') as f:
+            f.write(MARKED_TEX_SOURCE)
+        os.makedirs(os.path.join(td, 'assets'))
+        with open(os.path.join(td, 'assets', 'global.bin'), 'wb') as f:
+            f.write(b'OTHER-GLOBAL')
+        with open(os.path.join(td, 'assets', 'extra.bin'), 'wb') as f:
+            f.write(b'OTHER-EXTRA')
+        with open(os.path.join(td, 'assets', 'loose.png'), 'wb') as f:
+            f.write(b'OTHER-POISON')
+        os.makedirs(os.path.join(td, 'btpl.assets'))
+        with open(os.path.join(td, 'btpl.assets', 'poison.bin'), 'wb') as f:
+            f.write(b'OTHER-POISON')
+
+    _EXPECTED = {
+        # own dir wins (never shadowed by the other dirs' same-named files)
+        'global.bin': b'OWN-GLOBAL',
+        'loose.png': b'OWN-LOOSE',
+        'logo.png': b'OWN-LOGO',
+        # other dirs only fill in missing keys (classic all-dirs fallback)
+        'extra.bin': b'OTHER-EXTRA',
+        'poison.bin': b'OTHER-POISON',
+    }
+
+    def test_handle_template_id_own_dir_wins_with_fallback(self):
+        with tempfile.TemporaryDirectory() as own, tempfile.TemporaryDirectory() as other:
+            self._make_own_dir(own)
+            self._make_other_dir(other)
+            try:
+                self.assertTrue(templating.register_new_template_dir(own))
+                self.assertTrue(templating.register_new_template_dir(other))
+                template_obj, attachments, template_str = templating.handle_template(
+                    'btpl', None, tformat='tex')
+                self.assertEqual(attachments, self._EXPECTED)
+            finally:
+                templating.remove_from_template_dir(own)
+                templating.remove_from_template_dir(other)
+
+    def test_from_tid_own_dir_wins_with_fallback(self):
+        with tempfile.TemporaryDirectory() as own, tempfile.TemporaryDirectory() as other:
+            self._make_own_dir(own)
+            self._make_other_dir(other)
+            try:
+                self.assertTrue(templating.register_new_template_dir(own))
+                self.assertTrue(templating.register_new_template_dir(other))
+                got = templating.DocTemplate.from_tid('btpl', tformat='tex')
+                self.assertEqual(got.attachments, self._EXPECTED)
+            finally:
+                templating.remove_from_template_dir(own)
+                templating.remove_from_template_dir(other)
+
+    def test_reference_scan_falls_back_to_cwd_without_shadowing(self):
+        # references of a resolved template resolve against its own directory
+        # first; the working directory is a fallback that cannot shadow
+        src = MARKED_TEX_SOURCE.replace('placeholder text',
+                                         'placeholder text\n\\includegraphics{cwdonly.png}\n\\includegraphics{logo.png}')
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cwd_dir:
+            with open(os.path.join(td, 'btpl.tex'), 'w', encoding='utf-8') as f:
+                f.write(src)
+            with open(os.path.join(td, 'logo.png'), 'wb') as f:
+                f.write(b'OWN-LOGO')
+            # cwd files: one only reachable via the working directory
+            # (fallback must find it) and one shadowing the template's own
+            # file (fallback must NOT win)
+            with open(os.path.join(cwd_dir, 'cwdonly.png'), 'wb') as f:
+                f.write(b'CWD-ONLY')
+            with open(os.path.join(cwd_dir, 'logo.png'), 'wb') as f:
+                f.write(b'CWD-POISON')
+            try:
+                self.assertTrue(templating.register_new_template_dir(td))
+                old_cwd = os.getcwd()
+                os.chdir(cwd_dir)
+                try:
+                    template_obj, attachments, template_str = templating.handle_template(
+                        'btpl', None, tformat='tex')
+                    self.assertEqual(attachments.get('cwdonly.png'), b'CWD-ONLY')
+                    self.assertEqual(attachments.get('logo.png'), b'OWN-LOGO')
+                finally:
+                    os.chdir(old_cwd)
+            finally:
+                templating.remove_from_template_dir(td)
+
+    def test_template_file_location_is_not_shadowed_by_cwd(self):
+        # a same-named template file in the working directory must not
+        # hijack the loose-reference scan of a registered template object
+        def make_source(img):
+            return ('\\documentclass{article}\n\\begin{document}\n'
+                    '% pydocmaker:body:begin\n'
+                    f'\\includegraphics{{{img}}}\n'
+                    '% pydocmaker:body:end\n'
+                    '\\end{document}\n')
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cwd_dir:
+            with open(os.path.join(td, 'sha.tex'), 'w', encoding='utf-8') as f:
+                f.write(make_source('own.png'))
+            with open(os.path.join(td, 'own.png'), 'wb') as f:
+                f.write(b'OWN-REF')
+            # the CWD twin references a different file
+            with open(os.path.join(cwd_dir, 'sha.tex'), 'w', encoding='utf-8') as f:
+                f.write(make_source('poison.png'))
+            with open(os.path.join(cwd_dir, 'poison.png'), 'wb') as f:
+                f.write(b'CWD-POISON')
+            try:
+                self.assertTrue(templating.register_new_template_dir(td))
+                old_cwd = os.getcwd()
+                os.chdir(cwd_dir)
+                try:
+                    # passing the template object (like to_pdf does after
+                    # get_template_from_meta) uses the wrapper's template_id
+                    obj = templating.DocTemplate.from_tid('sha.tex', tformat='tex')
+                    template_obj, attachments, template_str = templating.handle_template(
+                        obj, None, tformat='tex')
+                    self.assertEqual(attachments.get('own.png'), b'OWN-REF')
+                    self.assertNotIn('poison.png', attachments)
+                finally:
+                    os.chdir(old_cwd)
+            finally:
+                templating.remove_from_template_dir(td)
+
+    def test_assets_stem_uses_first_dot_convention(self):
+        # the template specific assets folder is <first-part>.assets (the
+        # classic get_attachments convention), also for multi-dot ids
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, 'multi.typ.j2'), 'w', encoding='utf-8') as f:
+                f.write('#let x = 1\n{{ body }}\n')
+            os.makedirs(os.path.join(td, 'multi.assets'))
+            with open(os.path.join(td, 'multi.assets', 'a.bin'), 'wb') as f:
+                f.write(b'FIRST-DOT')
+            os.makedirs(os.path.join(td, 'multi.typ.assets'))
+            with open(os.path.join(td, 'multi.typ.assets', 'b.bin'), 'wb') as f:
+                f.write(b'LAST-DOT')
+            try:
+                self.assertTrue(templating.register_new_template_dir(td))
+                tds = templating.TemplateDirSource([td])
+                got = tds.get_own_attachments('multi.typ.j2')
+                self.assertEqual(got.get('a.bin'), b'FIRST-DOT')
+                self.assertNotIn('b.bin', got)
+            finally:
+                templating.remove_from_template_dir(td)
+
+    def test_get_attachments_still_merges_all_dirs(self):
+        # the explicit load-everything API keeps its all-directories merge
+        # semantics (used e.g. by get_all / CLI listings)
+        with tempfile.TemporaryDirectory() as own, tempfile.TemporaryDirectory() as other:
+            self._make_own_dir(own)
+            self._make_other_dir(other)
+            tds = templating.TemplateDirSource([own, other])
+            merged = tds.get_attachments(['btpl.tex'])
+            self.assertEqual(merged[''], {'global.bin': b'OTHER-GLOBAL',
+                                         'extra.bin': b'OTHER-EXTRA',
+                                         'loose.png': b'OTHER-POISON'})
+            self.assertEqual(merged['btpl.tex'], {'poison.bin': b'OTHER-POISON'})
 
 
 class TestTemplateDirSourceCache(unittest.TestCase):

@@ -21,6 +21,10 @@ Based on the ``constr`` class in ``core.py``, here are the available types and t
 *   **meta**:
     Used to store document-wide metadata.
     *   ``data``: A dictionary containing key-value pairs (e.g., ``title``, ``author``, ``template_id``).
+        Template parameters and file attachments live in reserved keys:
+        *   ``template_id`` / ``template``: the template to use (a registered template id or a raw template source string).
+        *   ``files_to_upload``: base64-encoded attachment files that ship with the document (written by ``Doc.set_template_to_meta`` and the CLI; keys may contain subpaths such as ``images/logo.png``).
+        *   ``attachments``: user attachment files as a ``{name: base64-string}`` mapping (see ``Doc.set_attachments``). On ``to_pdf`` / ``to_tex`` export both ``attachments`` and ``files_to_upload`` are base64-decoded and written next to the compiled main file, so templates can reference them by (relative) name. Attachment names must be safe relative paths: absolute paths and ``..`` segments are rejected on store and export.
 
 *   **markdown**:
     Text content that should be parsed using Markdown syntax.
