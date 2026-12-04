@@ -29,6 +29,43 @@ logging.basicConfig(
 log = logging.getLogger("pydocmaker")
 
 
+def sanitize_attachment_name(name: Any) -> str:
+    """Validate and normalize an attachment name into a safe relative path.
+
+    Attachment names become file names inside the (temporary) compile folder
+    and zip archives, so names coming from untrusted documents must not be
+    able to escape them: absolute paths, windows drive letters and ``..``
+    path segments are rejected with a ``ValueError``. Sub paths such as
+    ``images/logo.png`` are allowed, empty segments are dropped and
+    backslashes are normalized to forward slashes.
+
+    Args:
+        name: The attachment name (file name or relative path with sub folders).
+
+    Returns:
+        str: The normalized safe relative path.
+
+    Raises:
+        ValueError: If the name is empty, absolute, drive-lettered, escapes
+            upwards with ``..`` or contains no file name at all.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f'attachment names must be non-empty strings but was {name!r}')
+
+    norm = name.replace('\\', '/')
+
+    if os.path.isabs(norm) or (len(norm) > 1 and norm[1] == ':'):
+        raise ValueError(f'attachment names must be relative paths but was {name!r}')
+
+    parts = [p for p in norm.split('/') if p not in ('', '.')]
+    if '..' in parts:
+        raise ValueError(f'attachment names must not contain ".." path segments but was {name!r}')
+    if not parts:
+        raise ValueError(f'attachment names must contain a file name but was {name!r}')
+
+    return '/'.join(parts)
+
+
 class bcolors(Enum):
     HEADER = '\033[95m'
     OKBLUE = '\033[94m'

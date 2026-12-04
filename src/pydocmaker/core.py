@@ -24,7 +24,7 @@ import jinja2
 
 
 
-from .util import flatten_list, split_camel_case, upload_report_to_redmine, CommonJSONEncoder, MyJSONDecoder, limit_len, log, make_png_imageblob, loadfile_str
+from .util import flatten_list, split_camel_case, upload_report_to_redmine, CommonJSONEncoder, MyJSONDecoder, limit_len, log, make_png_imageblob, loadfile_str, sanitize_attachment_name
 
 from .backend.ex_html import convert as to_html
 from .backend.ex_docx import convert as to_docx
@@ -51,6 +51,10 @@ from .backend.pandoc_api import can_run_pandoc, pandoc_convert, pandoc_to_pdf, c
 from . import b64_data
 
 ALLOWED_ENGINES_PDF = 'tex latex typst typ word libreoffice pandoc'.split()
+
+#: metadata keys that are reserved for the templating/attachment machinery and
+#: must never be passed to a template as parameters
+RESERVED_META_KEYS = ["template_id", "files_to_upload", "additional_files", "attachments", "template"]
 
 np = None
 gImage = None
@@ -1013,7 +1017,7 @@ class Doc(UserList):
 
         attachments = meta.pop("files_to_upload", {})
         attachments.update(meta.pop("attachments", {}))
-        attachments = {k:base64.b64decode(v) if isinstance(v, str) else v for k, v in attachments.items()}
+        attachments = self._decode_meta_files(attachments)
     
         if template_id is None:
             template_str = meta.pop("template", None)
@@ -1027,7 +1031,8 @@ class Doc(UserList):
 
         try:
             template = DocTemplate.from_tid(template_id, tformat, template_dir)
-            template.params = {k:v for k, v in meta.items()}
+            # the reserved metadata keys are never template parameters
+            template.params = {k: v for k, v in meta.items() if k not in RESERVED_META_KEYS}
 
             template.attachments.update(attachments)
             return template
@@ -1196,6 +1201,219 @@ class Doc(UserList):
 
         self.update_meta(dc)
         return dc
+
+
+    def _attachments_dict(self) -> Dict[str, Any]:
+        """Return the live ``meta['data']['attachments']`` dict of this document.
+
+        Creates the metadata element and the ``attachments`` key if they do
+        not exist yet, so the returned dict can be mutated in place.
+        """
+        meta = self.get_meta()
+        if meta is None:
+            el = constr.meta(data={'attachments': {}})
+            self.add(el)
+            return el['data']['attachments']
+
+        data = meta.get('data')
+        if not isinstance(data, dict):
+            data = {}
+            meta['data'] = data
+
+        atts = data.get('attachments')
+        if atts is None:
+            atts = {}
+            data['attachments'] = atts
+        elif not isinstance(atts, dict):
+            raise TypeError(f'meta["data"]["attachments"] must be a dict but was {type(atts).__name__}')
+        return atts
+
+    @staticmethod
+    def _normalize_attachments(data: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize attachment names and values for storage in the metadata.
+
+        ``bytes`` values are base64-encoded (so the document stays JSON
+        serializable, exactly like ``set_template_to_meta`` and the CLI store
+        them) and ``data: ...;base64,`` URI prefixes are stripped, so image
+        blobs from ``make_png_imageblob`` or ``image_from_file`` can be given
+        as-is. Names are validated with :func:`sanitize_attachment_name` so
+        untrusted documents cannot smuggle path traversal names in.
+        """
+        out = {}
+        for k, v in data.items():
+            k = sanitize_attachment_name(k)
+            if isinstance(v, (bytes, bytearray)):
+                v = base64.b64encode(bytes(v)).decode('utf-8')
+            elif isinstance(v, str) and v.lstrip().startswith('data:') and ';base64,' in v:
+                v = v.split(';base64,', 1)[-1]
+            out[k] = v
+        return out
+
+    @staticmethod
+    def _decode_meta_files(meta_files: Dict[str, Any]) -> Dict[str, Any]:
+        """Decode metadata attachment entries (base64 strings) to bytes.
+
+        Values that are already bytes (or ``Path`` objects, which the typst
+        backend resolves) are passed through unchanged;
+        ``data: ...;base64,`` URI prefixes on strings are stripped before
+        decoding. Names are validated with :func:`sanitize_attachment_name`
+        so untrusted documents cannot smuggle path traversal names in.
+        """
+        out = {}
+        for k, v in meta_files.items():
+            k = sanitize_attachment_name(k)
+            if isinstance(v, str):
+                if v.lstrip().startswith('data:') and ';base64,' in v:
+                    v = v.split(';base64,', 1)[-1]
+                v = base64.b64decode(v)
+            out[k] = v
+        return out
+
+    @staticmethod
+    def _meta_files_and_params(meta: Dict[str, Any], files: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Load the attachment files from document metadata for exporters.
+
+        This is the shared implementation behind the no-template flows of
+        ``to_pdf`` and ``to_tex`` (with a template, ``get_template_from_meta``
+        already loaded and decoded the metadata attachments into
+        ``mytemplate.attachments``): the ``files_to_upload`` and ``attachments``
+        entries of the metadata are merged (``attachments`` wins) and their
+        base64 values decoded; the already-given ``files`` dict (the explicit
+        call arguments) keeps precedence over the metadata values. The
+        metadata keys reserved for the templating/attachment machinery
+        (``RESERVED_META_KEYS``) are excluded from the returned template
+        params.
+
+        Args:
+            meta: The ``meta['data']`` dict of the document.
+            files: The explicitly given files (e.g. ``files_to_upload`` /
+                ``additional_files`` call arguments), taking precedence.
+
+        Returns:
+            Tuple[dict, dict]: The merged files dict and the filtered params.
+        """
+        meta_files = {**meta.get('files_to_upload', {}), **meta.get('attachments', {})}
+        meta_files = Doc._decode_meta_files(meta_files)
+        files = {**meta_files, **files}
+        params = {k: v for k, v in meta.items() if k not in RESERVED_META_KEYS}
+        return files, params
+
+    def set_attachments(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        """Replaces the document attachments with the provided content.
+
+        Attachments are extra files (e.g. images referenced by a template)
+        stored in the metadata element of the document under
+        ``meta['data']['attachments']`` as a ``{name: base64-string}`` mapping.
+        On export (``to_pdf`` / ``to_tex``) they are decoded and written next
+        to the compiled main file, so templates can reference them by their
+        (relative) name, e.g. ``image("logo.png")`` or
+        ``\\includegraphics{logo.png}``.
+
+        Can be used in two ways::
+
+            .set_attachments({'device.png': 'base64str'})
+            .set_attachments(device_png='base64str')
+
+        ``bytes`` values are base64-encoded automatically and
+        ``data:...;base64,...`` URI prefixes are stripped, so the document
+        stays JSON serializable and the output of ``load_file_b64`` or
+        ``make_png_imageblob`` can be given as-is.
+
+        Names must be safe relative paths: sub folders such as
+        ``images/logo.png`` are allowed (and normalized), while absolute
+        paths and ``..`` segments raise a ``ValueError`` (they would escape
+        the compile folder / zip archive on export; see
+        :func:`pydocmaker.util.sanitize_attachment_name`).
+
+        This method *replaces* all existing attachments -- use
+        ``update_attachments`` to only add or overwrite single entries.
+
+        Args:
+            *args: A single dictionary ``{name: base64-string-or-bytes}``.
+            **kwargs: Additional ``name=base64-string-or-bytes`` pairs.
+
+        Returns:
+            dict: The new attachments content (the live dict inside the
+                metadata element, not a copy).
+        """
+        data = next(iter(args), {})
+        data.update(kwargs)
+
+        atts = self._attachments_dict()
+        atts.clear()
+        atts.update(self._normalize_attachments(data))
+        return atts
+
+
+    def get_attachments(self, default: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        """Gets the attachments stored in the metadata of this document.
+
+        Gets the ``meta['data']['attachments']`` content (a
+        ``{name: base64-string}`` mapping). The returned dict is the live
+        object inside the metadata element, not a copy -- mutating it modifies
+        the document.
+
+        Args:
+            default: Value to return if no attachments exist. Defaults to None.
+
+        Returns:
+            dict: The attachments mapping, or default if none exists.
+        """
+        data = self.get_meta(default={}).get('data')
+        if not isinstance(data, dict):
+            return default
+        return data.get('attachments', default)
+
+
+    def update_attachments(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        """Updates the document attachments with the provided content.
+
+        Existing entries with the same name are overwritten, all other
+        entries are kept. If no attachments exist yet, they are created (see
+        ``set_attachments`` for the storage format and accepted value types).
+
+        Examples::
+
+            .update_attachments({'device.png': 'base64str'})
+            .update_attachments(device_png='base64str')
+
+        Args:
+            *args: A single dictionary ``{name: base64-string-or-bytes}``.
+            **kwargs: Additional ``name=base64-string-or-bytes`` pairs.
+
+        Returns:
+            dict: The updated attachments content (the live dict inside the
+                metadata element, not a copy).
+        """
+        data = next(iter(args), {})
+        data.update(kwargs)
+
+        atts = self._attachments_dict()
+        atts.update(self._normalize_attachments(data))
+        return atts
+
+    def add_attachments(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        """Adds attachments to this document (alias for ``update_attachments``).
+
+        Like ``add_meta``, this creates the attachments if none exist yet
+        and merges into existing ones otherwise. See ``set_attachments`` for
+        the storage format and accepted value types.
+
+        Examples::
+
+            .add_attachments({'device.png': 'base64str'})
+            .add_attachments(device_png='base64str')
+
+        Args:
+            *args: A single dictionary ``{name: base64-string-or-bytes}``.
+            **kwargs: Additional ``name=base64-string-or-bytes`` pairs.
+
+        Returns:
+            dict: The attachments content (the live dict inside the metadata
+                element, not a copy).
+        """
+        return self.update_attachments(*args, **kwargs)
+
 
     def set_meta(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
         """
@@ -1749,7 +1967,7 @@ class Doc(UserList):
         if not mytemplate is None:
             params_from_meta = mytemplate.params
         else:
-            params_from_meta = {k:v for k, v in meta.items() if not k in ["template_id", "files_to_upload", "additional_files"]}
+            params_from_meta = {k:v for k, v in meta.items() if not k in RESERVED_META_KEYS}
         params.update(params_from_meta)
 
         if template_params:
@@ -1805,7 +2023,7 @@ class Doc(UserList):
         if not mytemplate is None and mytemplate.params:
             params_from_meta = mytemplate.params
         else:
-            params_from_meta = {k:v for k, v in meta.items() if not k in ["template_id", "files_to_upload", "additional_files", "attachments", "template"]}
+            params_from_meta = {k:v for k, v in meta.items() if not k in RESERVED_META_KEYS}
         params.update(params_from_meta)
 
         if template_params:
@@ -1879,6 +2097,16 @@ class Doc(UserList):
         Raises:
             Warning: If the provided file path does not end with '.zip' or '.pdf', a warning is issued and the file is assumed to be in PDF format.
 
+        Notes:
+            **Attachments:** files stored in the document metadata (``meta['data']['attachments']``,
+            see ``Doc.set_attachments``, base64 encoded) as well as the template asset files
+            (``meta['data']['files_to_upload']``, see ``Doc.set_template_to_meta``) are decoded
+            and written next to the compiled main file, where templates can reference them by
+            (relative) name. Precedence (highest first): explicit ``files_to_upload`` /
+            ``attachments`` / ``additional_files`` call arguments, document metadata entries,
+            the template's own asset files. Attachments are only shipped for the "typst" and
+            "tex" engines.
+
         See Also:
             additional_files (dict, optional): Passed via **kwargs; merged into files_to_upload.
             attachments (dict, optional): Passed via **kwargs; merged into files_to_upload.
@@ -1888,6 +2116,9 @@ class Doc(UserList):
         if files_to_upload is None:
             files_to_upload = {}
         
+        # explicit call arguments: `attachments` and `additional_files` are
+        # aliases merged under `files_to_upload`; they take precedence over
+        # the attachment files stored in the document metadata (loaded below)
         additional_files = kwargs.pop('additional_files', {})
         if additional_files:
             files_to_upload.update(additional_files)
@@ -1896,8 +2127,9 @@ class Doc(UserList):
         if attachments:
             files_to_upload.update(attachments)
 
-        params = {}
         meta = self.get_meta(default={}).get('data', {})
+
+        params = {}
         if engine is None:
             engine = determine_engine_from_template(template)
             if not engine is None and verb:
@@ -1923,9 +2155,16 @@ class Doc(UserList):
             template = mytemplate.template
             tformat = mytemplate.tformat
             params_from_meta = mytemplate.params
+            # mytemplate.attachments already contains the (decoded)
+            # attachment files from the document metadata; explicit call
+            # arguments keep precedence
             files_to_upload = {**mytemplate.attachments, **files_to_upload}
         else:
-            params_from_meta = {k:v for k, v in meta.items() if not k in ["template_id", "files_to_upload", "additional_files"]}
+            # no template in the metadata: load the metadata attachment files
+            # here (with a template, get_template_from_meta already loaded
+            # and decoded them into mytemplate.attachments); explicit call
+            # arguments keep precedence over the metadata values
+            files_to_upload, params_from_meta = self._meta_files_and_params(meta, files_to_upload)
 
         params.update(params_from_meta)
 
@@ -1968,7 +2207,7 @@ class Doc(UserList):
         if engine.startswith('typ'):
 
             def _to_pdf_typst(*ar, **kw):
-                s, attachments = to_typst(*ar, template=template, template_params=params, ret_attachments=True, template_engine=template_engine)
+                s, attachments = to_typst(*ar, template=template, template_params=params, ret_attachments=True, template_engine=template_engine, verb=verb)
 
                 on_warning = kw.pop("on_warning", None)
                 if on_warning is None:
@@ -2097,6 +2336,9 @@ class Doc(UserList):
                 A ".tex"/".latex" suffix writes the plain LaTeX source; anything else
                 (including ".zip" and streams) gets the zipped project folder.
             additional_files: Extra files to include in the ZIP (e.g., images, logos).
+                Attachment files stored in the document metadata (see ``Doc.set_attachments``)
+                are included automatically and base64-decoded; these call arguments take
+                precedence over the metadata values.
             template: The LaTeX template (Jinja2) to use. If None, uses one from document metadata.
             do_escape_template_params: Whether to escape LaTeX special chars in template params.
                 'auto' (the default) escapes plain-text values for plain Jinja2 LaTeX templates (strings starting
@@ -2123,9 +2365,16 @@ class Doc(UserList):
             template = mytemplate.template
         if not mytemplate is None:
             params_from_meta = mytemplate.params
+            # mytemplate.attachments already contains the (decoded)
+            # attachment files from the document metadata; explicit call
+            # arguments keep precedence
             additional_files = {**mytemplate.attachments, **additional_files}
         else:
-            params_from_meta = {k:v for k, v in meta.items() if not k in ["template_id", "files_to_upload", "additional_files"]}
+            # no template in the metadata: load the metadata attachment files
+            # here (with a template, get_template_from_meta already loaded
+            # and decoded them into mytemplate.attachments); explicit call
+            # arguments keep precedence over the metadata values
+            additional_files, params_from_meta = self._meta_files_and_params(meta, additional_files)
         params.update(params_from_meta)
 
         if template_params:
@@ -2156,7 +2405,10 @@ class Doc(UserList):
                 zipf.writestr('doc.json', self.to_json())
                 zipf.writestr('main.tex', tex)
                 for path in files:
-                    zipf.writestr(path, files[path])
+                    # guard against zip-slip: entry names must stay relative
+                    # paths inside the archive (no ".." segments, no
+                    # absolute paths)
+                    zipf.writestr(sanitize_attachment_name(path), files[path])
             in_memory_zip.seek(0)
             m = in_memory_zip.getvalue()
 

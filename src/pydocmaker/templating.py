@@ -7,6 +7,8 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, ChoiceLoader, Undefined, meta, TemplateNotFound, Template
 
+from .util import log
+
 TEMPLATE_EXTS = 'jinja2 j2 jinja j'.split() 
 
 # the priority in which to resolve templates
@@ -115,15 +117,31 @@ def determine_engine_from_template(template: Union[Template, str, Path], tformat
     return engine
 
 def get_template_source(template_obj:Template):
+    """Return the source string of a template object ('' when unavailable).
+
+    Accepts jinja2 Template objects (the source is recovered through the
+    environment loader), BlockDocTemplate and DocTemplate wrappers (their
+    ``template`` attribute) and raw template strings.
+    """
+    if isinstance(template_obj, str):
+        return template_obj
     if isinstance(template_obj, BlockDocTemplate):
         return template_obj.template
-    loader = getattr(template_obj.environment, 'loader', None)
-    if loader is None:
-        template_str = ''
-    else:
-        template_str, _, _ = loader.get_source(template_obj.environment, template_obj.name)
-
-    template_str, _, _ = loader.get_source(template_obj.environment, template_obj.name)
+    # DocTemplate wrappers carry the payload template in `template`
+    inner = getattr(template_obj, 'template', None)
+    if isinstance(inner, str):
+        return inner
+    if inner is not None and hasattr(inner, 'render'):
+        template_obj = inner
+    env = getattr(template_obj, 'environment', None)
+    loader = getattr(env, 'loader', None)
+    name = getattr(template_obj, 'name', None)
+    if loader is None or name is None:
+        return ''
+    try:
+        template_str, _, _ = loader.get_source(env, name)
+    except Exception:
+        return ''
     return template_str
 
 
@@ -135,7 +153,7 @@ def _block_template_from_source(source, tformat, template_id=None, attachments=N
     return BlockDocTemplate(source, tformat=tformat, template_id=template_id), (attachments if attachments is not None else {}), source
 
 
-def handle_template(template, default_template, tformat=None, template_engine='auto') -> Tuple[Template, dict, str]:
+def handle_template(template, default_template, tformat=None, template_engine='auto', verb=0) -> Tuple[Template, dict, str]:
     if template_engine not in ('auto', 'blocks', 'jinja2'):
         raise ValueError(f"template_engine must be one of 'auto', 'blocks', 'jinja2', got {template_engine!r}")
 
@@ -147,12 +165,33 @@ def handle_template(template, default_template, tformat=None, template_engine='a
     if hasattr(template, 'render'):
         template_obj:Template = template
         template_str = get_template_source(template_obj)
+        # loose file references of template objects: jinja2 loader templates
+        # carry their on-disk `filename`, Doc/BlockDocTemplate objects their
+        # `template_id` -- this is where the metadata template flow lands,
+        # because DocTemplate.from_tid hands only the inner template to the
+        # convert backends
+        ref = getattr(template_obj, 'filename', None) or getattr(template_obj, 'template_id', None)
+        if ref:
+            # pass the already fetched source so the scan does not re-read the
+            # template file from disk
+            attachments.update(_scan_template_file_references(ref, tformat, source=template_str or None, verb=verb))
     elif isinstance(template, str) and os.path.exists(template):
+        # a template directory is resolved to its single template file (the
+        # same behavior resolve_template_argument / the CLI -t option use)
+        if os.path.isdir(template):
+            template = _resolve_template_dir(template)
+        with open(template, 'r', encoding='utf-8-sig') as f:
+            src = f.read()
+        # collect files referenced by the template that live next to it
+        scanned = _scan_template_file_references(template, tformat, source=src, verb=verb)
+        if verb: 
+            for k, v in scanned.items():
+                log.info(f'Found attachment file: "{k}" (len={len(v)})')
+
         if template_engine in ('auto', 'blocks'):
-            with open(template, 'r', encoding='utf-8-sig') as f:
-                src = f.read()
             if detect_block_template(src) or template_engine == 'blocks':
-                return _block_template_from_source(src, tformat, template_id=os.path.basename(template))
+                return _block_template_from_source(src, tformat, template_id=os.path.basename(template), attachments=scanned)
+        attachments.update(scanned)
         template_obj = Template(template)
     elif template is None or (isinstance(template, str) and not template):
         template_str = '{{ body }}'
@@ -185,18 +224,30 @@ def handle_template(template, default_template, tformat=None, template_engine='a
             template_obj = Template(template)
             template_str = str(template)
         else:
-            # load the template's assets (the global "assets/" folder and the
-            # template specific "<id>.assets/" folder of the registered template
-            # directories) exactly like DocTemplate.from_tid does for the
-            # metadata flow, so template ids given directly (e.g.
-            # doc.to_pdf(..., template="default")) find their asset files too
+            # fetch the source once and reuse it for the reference scan below
+            # (avoids re-reading the template file from disk)
+            template_str = get_template_source(template_obj)
+
+            # load the template's assets: its own directory wins, the other
+            # registered template directories only fill in missing keys
             try:
-                template_attachments = tdir.get_attachments([resolved_id])
-                attachments.update(template_attachments.get('', {}))
-                attachments.update(template_attachments.get(resolved_id, {}))
+                attachments.update(tdir.get_own_attachments(resolved_id))
             except Exception as err:
                 util.log.warning(f'failed to load the attachments of template '
                                  f'{resolved_id!r}: {err}')
+
+            # also collect files referenced by the template source that live
+            # next to the template file (loose assets; the same reference scan
+            # the CLI -t / set_template_to_meta flows use). Files from the
+            # assets folders keep precedence over scanned references.
+            own_dir = tdir.get_own_dir(resolved_id)
+            tpath = os.path.join(own_dir, resolved_id) if own_dir else None
+            for key, value in _scan_template_source(tpath, tformat, source=template_str or None, verb=verb).items():
+                attachments.setdefault(key, value)
+
+            # finally fill in missing keys from the other registered template
+            # directories (non-shadowing, so shared asset setups keep working)
+            apply_asset_fallback(attachments, tdir, resolved_id)
 
     else:
         raise KeyError(f'Unknown template type! {type(template)=}')
@@ -589,7 +640,7 @@ def _first_existing_file(locations):
     return None
 
 
-def find_template_file_references(source, tformat, base_dir=None, warn=None):
+def find_template_file_references(source, tformat, base_dir=None, warn=None, verb=0, search_cwd=True, search_dirs=None):
     """Scan a template source for references to external files.
 
     The scan collects references from format specific patterns
@@ -600,10 +651,12 @@ def find_template_file_references(source, tformat, base_dir=None, warn=None):
     an image file). Candidates that contain a macro (``\\``), a jinja
     expression (``{{``/``}}``) or start with ``http`` are skipped. Each
     remaining candidate is resolved as given (absolute paths), relative to
-    ``base_dir`` (the template's directory) and relative to the current
-    working directory; found files are returned as attachment bytes keyed by
-    the reference as written (forward slashes). Candidates that look like a
-    file name but cannot be resolved produce a warning.
+    ``base_dir`` (the template's directory) and relative to the directories
+    of ``search_dirs`` (the template's ``assets/`` and
+    ``<stem>.assets/`` folders); with ``search_cwd=True`` also relative to the
+    current working directory. Found files are returned as attachment bytes
+    keyed by the reference as written (forward slashes). Candidates that look
+    like a file name but cannot be resolved produce a warning.
 
     Args:
         source (str): the template source.
@@ -613,10 +666,21 @@ def find_template_file_references(source, tformat, base_dir=None, warn=None):
             the current working directory for relative references.
         warn (callable | None): sink for warning messages; defaults to the
             ``pydocmaker`` logger.
+        verb (int) verbose logging for anything evaluating to true
+        search_cwd (bool): also resolve references against the current working
+            directory (tried after ``base_dir`` and ``search_dirs``). The
+            template's own directory always takes precedence, so working
+            directory files can only fill in references the template does
+            not provide itself.
+        search_dirs (list[str] | None): additional directories (tried after
+            ``base_dir``) against which relative references are resolved --
+            the template flows pass the template's own ``assets/`` and
+            ``<stem>.assets/`` folders so references provided by those
+            folders are found and not warned about.
 
     Returns:
         tuple[dict, list]: the found attachments (``{key: bytes}``) and the
-        list of references that could not be resolved to an existing file.
+            list of references that could not be resolved to an existing file.
     """
     refs = []
     for pattern in (TEX_FILE_REF_RES if tformat == 'tex'
@@ -645,23 +709,35 @@ def find_template_file_references(source, tformat, base_dir=None, warn=None):
         seen.add(ref)
         if '\\' in ref or '{{' in ref or '}}' in ref or ref.startswith('http'):
             continue  # macro, jinja expression or url
-        locations = [ref]
-        if base_dir:
-            locations.append(os.path.join(base_dir, ref))
-        locations.append(os.path.join(os.getcwd(), ref))
+        if os.path.isabs(ref):
+            # absolute references resolve as given
+            locations = [ref]
+        else:
+            locations = []
+            if base_dir:
+                locations.append(os.path.join(base_dir, ref))
+            for d in (search_dirs or ()):
+                locations.append(os.path.join(d, ref))
+            if search_cwd:
+                locations.append(os.path.join(os.getcwd(), ref))
         path = _first_existing_file(locations)
         if path is None:
             unresolved.append(ref)
             if FILENAME_LIKE_RE.match(ref):
                 _emit_warning(warn, f'warning: template references {ref!r} but no such file was '
-                                    f'found (next to the template or in the working directory)')
+                                    f'found (next to the template {base_dir!r} or in the working directory)')
             continue
         try:
+            if verb:
+                log.info(f"loading attachment {ref=} from {path=}")
             with open(path, 'rb') as f:
                 attachments[ref.replace('\\', '/')] = f.read()
         except OSError as err:
             _emit_warning(warn, f'warning: could not read template reference {ref!r} '
                                 f'({path!r}): {err}')
+    if verb and unresolved:
+        log.warning(f"could not find attachments {unresolved=}")
+    
     return attachments, unresolved
 
 
@@ -928,6 +1004,145 @@ def _scan_tformat(tformat, path, source):
     return norm if norm is not None else _normalize_tformat_arg(template_file_tformat(path, source))
 
 
+def _locate_template_file(template_ref, tformat=None):
+    """Return the absolute path of the on-disk file of a template id / path.
+
+    A ref with a path separator is a real file location and is used as-is.
+    A bare name is a template id and is resolved against the registered
+    template directories *first*, so a same-named file in the working
+    directory cannot shadow the registered template (the working directory
+    is only consulted as a last resort for bare names that resolve to no
+    registered template). Returns None when no file can be located (raw
+    in-memory sources).
+    """
+    ref = str(template_ref)
+    if os.path.isabs(ref) or os.sep in ref or '/' in ref:
+        if os.path.isfile(ref):
+            return os.path.abspath(ref)
+        return None
+    resolved = _find_template_file_in_dirs(ref, tformat)
+    if resolved is not None:
+        return resolved
+    if os.path.isfile(ref):
+        return os.path.abspath(ref)
+    return None
+
+
+def _assets_stem(template_id):
+    """Stem of a template id for its template specific assets folder.
+
+    Everything before the first dot (``report.typ.j2`` -> ``report``),
+    matching the classic :meth:`TemplateDirSource.get_attachments`
+    convention, so assets folders named with the old rule keep working.
+    """
+    return str(template_id).split('.')[0]
+
+
+def _template_search_dirs(tpath):
+    """Extra search directories of a template file for the reference scan.
+
+    The template specific ``<stem>.assets/`` and the global ``assets/``
+    folders next to the template file -- the locations a template's
+    attachments are loaded from, so references provided by those folders
+    resolve during the scan (and do not produce spurious warnings). The
+    order mirrors :meth:`TemplateDirSource.get_own_attachments`: the template
+    specific folder wins over the global one.
+    """
+    base = os.path.dirname(os.path.abspath(str(tpath)))
+    stem = _assets_stem(os.path.basename(str(tpath)))
+    return [os.path.join(base, stem + '.assets'), os.path.join(base, 'assets')]
+
+
+def _scan_template_source(tpath, tformat, source=None, warn=None, verb=0):
+    """Scan a template file for references to external files (loose assets).
+
+    This is the loose-file counterpart of the assets-folder loading: files
+    referenced by the template source (``\\includegraphics``,
+    ``#image("...")``, filename-like block template parameter defaults, ...)
+    that live next to the template file -- or in the template's own
+    ``assets/`` / ``<stem>.assets/`` folders -- are collected so exports find
+    them without the document having to embed them via
+    ``set_template_to_meta`` or the CLI first. References resolve against the
+    template's own directory (and its assets folders) *first*, with the
+    working directory as a fallback -- the template's own files always take
+    precedence, so working directory files cannot shadow them. Returns
+    ``{}`` when the template file cannot be located or read (never raises).
+    """
+    if not tpath:
+        return {}
+    if source is None:
+        try:
+            with open(tpath, 'r', encoding='utf-8-sig') as f:
+                source = f.read()
+        except OSError as err:
+            _emit_warning(warn, f'warning: could not read the template file {tpath!r}: {err}')
+            return {}
+    try:
+        scanned, _unresolved = find_template_file_references(
+            source, _scan_tformat(tformat, tpath, source),
+            os.path.dirname(os.path.abspath(tpath)), warn=warn, verb=verb,
+            search_cwd=True, search_dirs=_template_search_dirs(tpath))
+        return scanned
+    except Exception as err:
+        _emit_warning(warn, f'warning: failed to scan the template {tpath!r} '
+                            f'for file references: {err}')
+        return {}
+
+
+def _scan_template_file_references(template_ref, tformat, source=None, warn=None, verb=0):
+    """Scan the on-disk template file of a template id / path for loose assets."""
+    return _scan_template_source(_locate_template_file(template_ref, tformat),
+                                 tformat, source=source, warn=warn, verb=verb)
+
+
+def _read_assets_folder(folderpath):
+    """Read the files of an assets folder as ``{name: bytes}``.
+
+    Sub directories are skipped; unreadable files produce a warning and are
+    skipped as well.
+    """
+    dc = {}
+    if not (os.path.exists(folderpath) and os.path.isdir(folderpath)):
+        return dc
+    for file in os.listdir(folderpath):
+        filepath = os.path.join(folderpath, file)
+        if not os.path.isfile(filepath):
+            continue  # skip sub directories
+        try:
+            with open(filepath, 'rb') as f:
+                dc[file] = f.read()
+        except OSError as err:
+            util.log.warning(f'could not read the template asset {filepath!r}: {err}')
+    return dc
+
+
+def apply_asset_fallback(attachments, tds, template_id):
+    """Fill in missing attachment keys from the classic all-dirs merge.
+
+    The ``assets/`` and ``<stem>.assets/`` folders of ALL registered
+    template directories (the classic :meth:`TemplateDirSource.get_attachments`
+    merge) are consulted, but existing entries are never overwritten -- the
+    template's own directory (assets folders and scanned loose references)
+    always takes precedence, so same-named files of other template directories
+    cannot shadow this template's assets, while setups that share assets
+    across registered directories keep working.
+
+    Args:
+        attachments (dict): the already collected ``{name: bytes}`` attachments
+            (modified in place).
+        tds (TemplateDirSource): the template directory source.
+        template_id (str): the resolved template id (e.g. ``'report.typ'``).
+
+    Returns:
+        dict: The updated attachments dict (the same object).
+    """
+    template_id = str(template_id)
+    atts = tds.get_attachments([template_id])
+    for key, value in {**atts[''], **atts.get(template_id, {})}.items():
+        attachments.setdefault(key, value)
+    return attachments
+
+
 def resolve_template_argument(template, tformat=None, template_params=None, warn=None):
     """Resolve a template argument to a registered template id with attachments.
 
@@ -946,10 +1161,11 @@ def resolve_template_argument(template, tformat=None, template_params=None, warn
       docx templates are forwarded to the docx exporter directly).
 
     In all file based cases the template source is scanned for references to
-    external files (``\\includegraphics``, ``#image("...")`` etc.) and string
-    template parameter values that point at existing files are loaded as
-    attachments (both searched next to the template file first) -- exactly
-    like the ``pydocmaker build -t`` CLI flow.
+    external files (``\\includegraphics``, ``#image("...")`` etc.) -- resolved
+    only against the template's own directory -- and string template
+    parameter values that point at existing files are loaded as attachments
+    (searched next to the template file first, then the working directory)
+    -- exactly like the ``pydocmaker build -t`` CLI flow.
 
     Args:
         template (str | Path | None): template id, template file path or
@@ -998,9 +1214,9 @@ def resolve_template_argument(template, tformat=None, template_params=None, warn
         if tformat is None:
             tformat = template_file_tformat(tpath, source='')
         template = register_raw_template_file(tpath, source=source)
-        scanned, _unresolved = find_template_file_references(
-            source, _scan_tformat(tformat, tpath, source), template_dir, warn=warn)
-        attachments.update(scanned)
+        # a template's own directory wins, the working directory is the
+        # fallback (see _scan_template_source)
+        attachments.update(_scan_template_source(tpath, tformat, source=source, warn=warn))
     elif isinstance(tmpl, str) and tmpl:
         # a template id from the registered template directories: locate its
         # on-disk file so the source can be scanned for file references, too
@@ -1014,9 +1230,7 @@ def resolve_template_argument(template, tformat=None, template_params=None, warn
             try:
                 with open(tpath, 'r', encoding='utf-8-sig') as f:
                     source = f.read()
-                scanned, _unresolved = find_template_file_references(
-                    source, _scan_tformat(tformat, tpath, source), template_dir, warn=warn)
-                attachments.update(scanned)
+                attachments.update(_scan_template_source(tpath, tformat, source=source, warn=warn))
             except OSError:
                 pass
 
@@ -1447,17 +1661,7 @@ class TemplateDirSource():
             templates = list(templates.keys())
         
         def helper(folder, template_dir):
-            dc = {}
-            folderpath = os.path.join(template_dir, folder) 
-            if os.path.exists(folderpath) and os.path.isdir(folderpath):
-                for file in os.listdir(folderpath):
-                    filepath = os.path.join(folderpath, file)
-                    if not os.path.isfile(filepath):
-                        continue  # skip sub directories
-                    with open(filepath, 'rb') as f:
-                        dc[file] = f.read()
-            return dc
-        
+            return _read_assets_folder(os.path.join(template_dir, folder))
 
         attachments = {'': {}}
         for template_dir in self.template_dirs:
@@ -1468,9 +1672,42 @@ class TemplateDirSource():
         for template in (templates):
             attachments[template] = {}
             for template_dir in self.template_dirs:
-                folder = template.rsplit('.')[0] + '.assets'
+                folder = _assets_stem(template) + '.assets'
                 attachments[template].update(helper(folder, template_dir))
         return attachments
+
+    def get_own_dir(self, template_id):
+        """Return the registered directory the template file lives in.
+
+        The first directory (in the order the jinja2 loader searches them)
+        that contains the template file -- i.e. the directory the loader
+        actually serves the template from.
+        """
+        template_id = str(template_id)
+        for d in self.template_dirs:
+            if os.path.isfile(os.path.join(d, template_id)):
+                return d
+        return None
+
+    def get_own_attachments(self, template_id):
+        """Load a resolved template id's attachments from its own directory.
+
+        Reads ONLY the global ``assets/`` folder and the template specific
+        ``<stem>.assets/`` folder of the directory the template file lives
+        in. Use :func:`apply_asset_fallback` afterwards to also fill in
+        missing keys from the other registered template directories (the
+        classic all-directories merge) without shadowing these entries.
+
+        Returns:
+            dict: The merged ``{name: bytes}`` attachments.
+        """
+        template_id = str(template_id)
+        attch = {}
+        own = self.get_own_dir(template_id)
+        if own is not None:
+            attch.update(_read_assets_folder(os.path.join(own, 'assets')))
+            attch.update(_read_assets_folder(os.path.join(own, _assets_stem(template_id) + '.assets')))
+        return attch
     
     def get_all_filenames(self):
         """Get all filenames in all template directories."""
@@ -1611,13 +1848,32 @@ class DocTemplate():
         # directory (the old t.get_all() here walked and compiled everything)
         block_templates = t.get_block_templates()          # cached per instance
         params = t.get_params([template_id])[template_id]  # one params.json stat round or one fallback analysis
-        attachments = t.get_attachments([template_id])     # reads only global + this template's assets
-        # global assets and template specific assets
-        attch = {**attachments[''], **attachments[template_id]}
+        # the template's attachments are loaded from ITS directory first (the
+        # global assets/ and the template specific <stem>.assets/ folders of
+        # the directory the template file lives in); the other registered
+        # template directories only fill in missing keys afterwards
+        # (see apply_asset_fallback), so same-named files of other template
+        # directories cannot be loaded for this template
+        attch = t.get_own_attachments(template_id)
+
+        # locate the template's on-disk file (needed for the reference scan)
+        own_dir = t.get_own_dir(template_id)
+        tpath = os.path.join(own_dir, template_id) if own_dir else None
 
         if template_id in block_templates:
+            # loose files referenced by the template source: the metadata flow
+            # hands only the raw source string to the convert backends, so
+            # references next to the template file must be collected here
+            # (jinja templates are covered by handle_template, which sees the
+            # compiled template object with its on-disk filename); the
+            # already parsed source is passed so the file is not re-read
+            scanned = _scan_template_source(tpath, tformat, source=block_templates[template_id].template)
+            for key, value in scanned.items():
+                attch.setdefault(key, value)
+            apply_asset_fallback(attch, t, template_id)
             return BlockDocTemplate(block_templates[template_id].template, params=params,
                                     attachments=attch, tformat=None, template_id=template_id)
+        apply_asset_fallback(attch, t, template_id)
         template = t.env.get_template(template_id)         # compiles exactly one template
         return DocTemplate(template, params, attch, t.env, template_id)
 

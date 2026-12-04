@@ -25,7 +25,7 @@ A minimal easy to use python document maker to create reports in `pdf`, `md`, `t
 
 Full documentation at https://pydocmaker.readthedocs.io/en/latest/
 
-For an **example of a created PDF document** please see `README.pdf` (located within the root folder of this repository) which is this `README.md` file converted to pdf via `pydocmaker` and `typst` with the `report` template.  
+For an **example of a created PDF document** please see [README.pdf](https://github.com/TobiasGlaubach/pydocmaker/blob/main/README.pdf) (located within the root folder of this repository) which is this `README.md` file converted to pdf via `pydocmaker` and `typst` with the `report` template.  
 
 ## Installation
 
@@ -359,6 +359,47 @@ for backward compatibility. Shipped examples: `base.tex`, `base.html`, `base.typ
 NOTE for LaTeX templates: parameter names that collide with LaTeX kernel macros (`title`, `author`,
 `date`) produce inert `\providecommand` definitions; use names such as `reporttitle` when the value
 shall be displayed in the document body.
+
+
+### Document Attachments
+
+Attachments are extra files (e.g. images referenced by a template) that travel with the document
+inside its metadata element (`meta['data']['attachments']`, a `{name: base64-string}` mapping, so
+saved documents stay JSON serializable). On `to_pdf()` / `to_tex()` they are decoded and written
+next to the compiled main file, where templates can reference them by (relative) name:
+
+```python
+import pydocmaker as pyd
+
+doc = pyd.Doc().add_text('My Report')
+
+# add attachment files (bytes are base64-encoded automatically,
+# data-URI prefixes are stripped)
+doc.set_attachments({'logo.png': pyd.load_file_b64('logo.png')})   # replace all
+doc.update_attachments({'device.png': open('device.png', 'rb').read()})  # merge
+doc.get_attachments()   # -> {'logo.png': '...', 'device.png': '...'}
+
+# the template then references them by name, e.g. in Typst:
+#   #image("logo.png", width: 2cm)
+# or in LaTeX:
+#   \includegraphics[width=2cm]{logo.png}
+
+doc.to_pdf('myreport.pdf')  # logo.png / device.png are shipped with the compile folder
+```
+
+Notes:
+
+- `add_attachments` is an alias for `update_attachments` (create-or-merge semantics, like
+  `add_meta`); `set_attachments` replaces all existing entries.
+- Attachment names must be safe relative paths: sub folders such as `images/logo.png` work, while
+  absolute paths and `..` segments are rejected with a `ValueError` (they would escape the compile
+  folder or the zip archive when exporting an untrusted document).
+- Precedence (highest first): explicit `files_to_upload` / `attachments` / `additional_files`
+  call arguments, document metadata entries, the template's own asset files
+  (see `set_template_to_meta`).
+- Attachments are shipped for the `typst` and `tex` PDF engines and `to_tex()`; the metadata
+  template flow (`get_template_from_meta`) picks them up for all template-based exporters.
+- `Doc.set_meta` replaces the whole metadata dict and thereby drops attachments as well.
 
 
 ### Install Optional Requirements

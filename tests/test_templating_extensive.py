@@ -722,6 +722,35 @@ class TestSetTemplateToMetaFilePaths(unittest.TestCase):
             finally:
                 pyd.templating.remove_from_template_dir(td)
 
+    def test_metadata_flow_pdf_build_uses_loose_references(self):
+        # a document whose metadata carries only the template_id (no embedded
+        # attachments -- like a document created before set_template_to_meta,
+        # or hand-written metadata): from_tid must collect the loose files
+        # referenced by the template source so the compile finds them
+        src = ('// pydocmaker:parameters:begin \n\n'
+               '// pydocmaker:param:pTitle\n'
+               '#let pTitle = ""\n\n'
+               '// pydocmaker:param:pLogo\n'
+               '#let pLogo = "logo.png"\n\n'
+               '// pydocmaker:parameters:end \n\n'
+               '#image("logo.png", width: 2cm)\n'
+               '// pydocmaker:body:begin\n'
+               'placeholder\n'
+               '// pydocmaker:body:end\n')
+        with tempfile.TemporaryDirectory() as td:
+            make_template_dir(td, source=src)
+            # no assets/ folder: logo.png lives loose next to the template
+            try:
+                self.assertTrue(pyd.register_new_template_dir(td))
+                doc = pyd.Doc().add_text('Body')
+                doc.set_template_to_meta('tmpl.typ', with_assets=False, on_exist='overwrite')
+                meta = self._meta(doc)
+                self.assertEqual(meta['template_id'], 'tmpl.typ')
+                self.assertEqual(meta.get('files_to_upload', {}), {})
+                assert_valid_pdf(self, doc.to_pdf(engine='typst', verb=0))
+            finally:
+                pyd.templating.remove_from_template_dir(td)
+
 
 if __name__ == '__main__':
     unittest.main()
